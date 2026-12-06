@@ -83,6 +83,7 @@ pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+mod frametimes;
 mod finals;
 pub mod cardzones;
 mod fillclose;
