@@ -1754,6 +1754,7 @@ fn free_list(host: &Host, lists: &mut Vec<OwnList>, finished: u64) -> Option<usi
 fn car_field<'a>(
     car: &'a mut Option<crate::fgcar::mask::Mask>,
     old: &mut Option<crate::fgcar::mask::Mask>,
+    table: &mut Option<crate::fgcar::mask::Table>,
     list: &ID3D12GraphicsCommandList,
     inputs: &Inputs,
     reset: bool,
@@ -1782,8 +1783,9 @@ fn car_field<'a>(
         shadow,
         fov: inputs.fov,
     };
-    car.as_mut()?.record(list, &from).inspect_err(said).ok()
-}
+    let (field, held) = car.as_mut()?.record(list, &from).inspect_err(said).ok()?;
+    *table = Some(held);
+    Some(field)
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
@@ -2444,6 +2446,7 @@ pub(crate) fn present(
     host.graphics_wait(&show_fence, p.read_until[set]);
     let mut car = p.car.take();
     let mut car_old = None;
+    let mut car_table = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2526,7 +2529,7 @@ pub(crate) fn present(
                         let distortion = if context.patched.disocclusion {
                             // AMD's interpolation pass would misread the shadow's mark.
                             let shadow = context.patched.interpolation && crate::fgcar::shadow_on();
-                            car_field(&mut car, &mut car_old, list, &inputs, reset, shadow)
+                            car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset, shadow)
                         } else {
                             None
                         };
@@ -2600,7 +2603,7 @@ pub(crate) fn present(
     });
     p.car = car;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old)));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old, car_table)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
