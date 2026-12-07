@@ -18709,21 +18709,52 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
+fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
+    *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+}
+
+/// The commands that may have been running where a list stopped at
+/// command `done`: those between the barriers around it (work between
+/// barriers overlaps on the GPU), by kind, and what the markers just
+/// before them say (`HostList::note_op`, `HostList::note_program`: with
+/// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
-    let to = history[done..]
+    let done = done.min(history.len());
+    let stopped_on_barrier = history.get(done).is_some_and(is_breadcrumb_barrier);
+    let before = if stopped_on_barrier {
+        let mut prev = done;
+        while prev > 0 && is_breadcrumb_barrier(&history[prev - 1]) {
+            prev -= 1;
+        }
+        prev
+    } else {
+        done
+    };
+    let from = history[..before].iter().rposition(is_breadcrumb_barrier).map_or(0, |b| b + 1);
+    let after = if stopped_on_barrier {
+        let mut next = done + 1;
+        while history.get(next).is_some_and(is_breadcrumb_barrier) {
+            next += 1;
+        }
+        next
+    } else {
+        done
+    };
+    let to = history[after..]
         .iter()
-        .position(barrier)
-        .map_or(history.len(), |b| (done + b).max(done + 1));
+        .position(is_breadcrumb_barrier)
+        .map_or(history.len(), |b| (after + b).max(done.saturating_add(1).min(history.len())));
     let mut text = format!(", commands {from}..{to} between its barriers:");
     let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // From just before the command (or consecutive barrier run) the GPU had not finished:
+    // the first twelve after the barrier named draws long done when a list of 79 mesh draws
+    // stopped at its 45th.
+    for i in from.max(before.saturating_sub(4))..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER
+            || (is_breadcrumb_barrier(&op) && i != done)
+            || shown == 12
+        {
             continue;
         }
         shown += 1;
