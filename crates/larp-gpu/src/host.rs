@@ -3283,6 +3283,9 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        let native_half = is_amd && crate::half_probe::matches(&device, &queue).unwrap_or(false);
+        larp_shader::emit::half_convert::set_native(native_half);
+        tracing::info!(native_half, "host shader half-float conversion");
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
