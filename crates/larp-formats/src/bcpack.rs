@@ -24,7 +24,9 @@ impl Tables {
 }
 
 /// Unpacks `src`, a stream of BC format `bc`, into `dst`, whose length gives
-/// the block count. `dst` is left untouched on an error.
+/// the block count. `dst` is left untouched on an error. Each thread keeps the
+/// crate's record buffer between calls (up to that of a 4 MiB BC6H or BC7
+/// request), so a warm worker decodes without allocating.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     fast_bcpack::decode(bc, src, dst, &tables.0)
 }
