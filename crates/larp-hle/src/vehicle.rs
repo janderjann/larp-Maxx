@@ -70,6 +70,12 @@ const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+
+/// The model's 64-bit asset key in build 1.0.2.1. The title registers
+/// the model pointer in its asset table using this field (RVA 0x003d5d43).
+/// GET_ENTITY_MODEL returns the same field from the registered model.
+const VEH_MODEL_KEY_OFF: u64 = 0x60;
+const WHEELCHAIR_MODEL_KEY: u64 = 0x7f65_8022_2551_992e;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -175,6 +181,7 @@ pub enum Seat {
     Driver,
     AircraftPilot,
     Passenger,
+    Wheelchair,
 }
 
 fn ptr_ok(at: u64) -> bool {
@@ -390,13 +397,7 @@ pub fn seat() -> Seat {
                 let handle = ((player + 0x9c) as *const u32).read_unaligned();
                 match vehicle_ped_is_in(base, player, handle) {
                     None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
-                        } else {
-                            Seat::Driver
-                        }
-                    }
+                    Some(veh) if is_driver_of(base, veh, player) => driver_seat(veh),
                     Some(_) => Seat::Passenger,
                 }
             }
@@ -646,22 +647,28 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
 }
 
 /// # Safety
-/// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+/// Called with the known build and a vehicle from the local player's seat check.
+unsafe fn driver_seat(veh: u64) -> Seat {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return Seat::Driver;
     }
-    // SAFETY: the vehicle's model info, pointer-checked.
+    // SAFETY: the vehicle's model info is pointer- and type-checked.
     unsafe {
         let model_info = ((veh + 0x20) as *const u64).read_unaligned();
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return Seat::Driver;
         }
         let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        if veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0 {
+            return Seat::AircraftPilot;
+        }
+        let key = ((model_info + VEH_MODEL_KEY_OFF) as *const u64).read_unaligned();
+        // This model is classified as a car, but its scripted seat uses the
+        // normal aim and fire triggers rather than the driving overrides.
+        if key == WHEELCHAIR_MODEL_KEY { Seat::Wheelchair } else { Seat::Driver }
     }
 }
 
@@ -725,19 +732,33 @@ mod tests {
     }
 
     #[test]
-    fn helicopter_model_uses_aircraft_controls() {
-        // is_aircraft clears the vehicle pointer's low four flag bits.
+    fn wheelchair_seat_is_distinct_from_cars_and_aircraft() {
         #[repr(align(16))]
         struct Vehicle([u8; 0x30]);
 
         let mut vehicle = Vehicle([0; 0x30]);
-        let mut model = [0u32; 0x80];
-        model[0x99 / 4] = u32::from_ne_bytes([0, MODEL_TYPE_VEHICLE, 0, 0]);
+        let mut model = [0_u64; 0x40];
+        let model_ptr = model.as_mut_ptr();
+        // SAFETY: the model holds every field read by driver_seat. The
+        // vehicle is 16-byte aligned because that read clears pointer flags.
+        let model = unsafe {
+            std::slice::from_raw_parts_mut(model_ptr.cast::<u8>(), model.len() * 8)
+        };
+        model[0x99] = MODEL_TYPE_VEHICLE;
         write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
-        for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
-            model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
-            // SAFETY: vehicle and model cover the offsets read by is_aircraft.
-            assert_eq!(unsafe { is_aircraft(vehicle.0.as_ptr() as u64) }, aircraft);
+        for (kind, key, seat) in [
+            (0, 0, Seat::Driver),
+            (0, WHEELCHAIR_MODEL_KEY, Seat::Wheelchair),
+            (0, 0x7f65_8022_2551_992f, Seat::Driver),
+            (1, 0, Seat::AircraftPilot),
+            (5, 0, Seat::AircraftPilot),
+            (6, 0, Seat::AircraftPilot),
+            (9, 0, Seat::Driver),
+        ] {
+            write_u32(model, VEH_MODEL_TYPE_OFF as usize, kind);
+            write_u64(model, VEH_MODEL_KEY_OFF as usize, key);
+            // SAFETY: both objects cover the corresponding model and vehicle fields.
+            assert_eq!(unsafe { driver_seat(vehicle.0.as_ptr() as u64) }, seat);
         }
     }
 
