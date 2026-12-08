@@ -132,6 +132,7 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
             let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
             h.add(0);
             h.add(u64::from(*op as u8));
+            h.add(u64::from(inst.flags));
             a.hash(&mut h);
             b.hash(&mut h);
         }
@@ -190,7 +191,7 @@ fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32) -> boo
     let ib = &insts[b_idx as usize];
     match (&ia.op, &ib.op) {
         (Op::Bin(op1, x1, y1), Op::Bin(op2, x2, y2)) => {
-            if op1 != op2 {
+            if op1 != op2 || ia.flags != ib.flags {
                 return false;
             }
             let c1 = matches!(op1, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
@@ -334,6 +335,7 @@ enum UsageCall {
 /// it, and each block's children in the dominator tree.
 struct Tree {
     order: Vec<usize>,
+    idom: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
@@ -496,6 +498,9 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
+                if passes & FIXED != 0 {
+                    changed |= self.hoist_loops(passes);
+                }
                 if !changed {
                     break;
                 }
@@ -609,6 +614,7 @@ impl Module {
         }
         Tree {
             order,
+            idom,
             children,
             preds,
         }
@@ -1058,15 +1064,7 @@ impl Module {
         binding().unwrap_or(false)
     }
 
-    /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
-    /// take it, [`UNIFORM_INDEX`] and [`NON_UNIFORM_INDEX`] (0: none does).
-    ///
-    /// A buffer's size query gets a handle of its own with a non-uniform index (the lowering's
-    /// `size_view_handle`: AMD's `amdxc64` crashes, null read at 0x8, when a `getDimensions`
-    /// shares a uniform heap handle with the buffer's loads). Its index is computed apart from
-    /// the loads' handle's, the same way: one value for both, after a merge of the two, crashes
-    /// the same compiler again (22 compute programs of the title on an RX 9070 XT, 25.x
-    /// drivers). [`Self::merge`] keeps two such indices apart.
+    /// See [`Self::merge`] and [`heap_index_kinds`].
     fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0u8; self.insts.len()];
         for inst in &self.insts {
@@ -1374,6 +1372,212 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Safe loop-invariant code motion (`FIXED`): hoists loop-invariant pure
+    /// arithmetic, handle creation, constant-buffer loads, and immutable host
+    /// table (`t252`/`t253`/`t255`) reads out of natural loops into a unique
+    /// preheader block, letting downstream `merge()` deduplicate them across
+    /// the whole function.
+    fn hoist_loops(&mut self, passes: u32) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let dominates = |idom: &[usize], a: usize, mut b: usize| -> bool {
+            if a == b {
+                return true;
+            }
+            while b != 0 {
+                let next = idom[b];
+                if next == usize::MAX || next == b {
+                    return false;
+                }
+                b = next;
+                if b == a {
+                    return true;
+                }
+            }
+            a == 0
+        };
+        // Collect natural loops grouped by header.
+        let mut by_header: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for &latch in &tree.order {
+            for &succ in successors(self.blocks[latch].term).iter() {
+                if dominates(&tree.idom, succ, latch) {
+                    by_header.entry(succ).or_default().push(latch);
+                }
+            }
+        }
+        if by_header.is_empty() {
+            return false;
+        }
+        let mut loops: Vec<(usize, Vec<usize>, Vec<bool>)> = Vec::with_capacity(by_header.len());
+        for (header, latches) in by_header {
+            let mut in_loop = vec![false; n];
+            in_loop[header] = true;
+            let mut work = Vec::new();
+            for latch in latches {
+                if !in_loop[latch] {
+                    in_loop[latch] = true;
+                    work.push(latch);
+                }
+            }
+            while let Some(b) = work.pop() {
+                for &p in &tree.preds[b] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            let body: Vec<usize> = tree.order.iter().copied().filter(|&b| in_loop[b]).collect();
+            loops.push((header, body, in_loop));
+        }
+        // Process innermost loops first so hoisted invariants can cascade out
+        // through enclosing loops.
+        loops.sort_by_key(|(_, body, _)| body.len());
+
+        let effects = self.effects();
+        let ff = self.fixed_funcs();
+        let every = passes & FIXED != 0 && !self.stores_to_buffers();
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+        let mut idom = tree.idom;
+        let mut any_changed = false;
+
+        for (header, body, in_loop) in loops {
+            // Require a single entry predecessor outside the loop.
+            let mut outside = tree.preds[header].iter().copied().filter(|&p| !in_loop[p]);
+            let Some(pred) = outside.next() else { continue };
+            if outside.next().is_some() {
+                continue;
+            }
+            // Check whether `pred` can directly host hoisted ops or needs a
+            // dedicated preheader edge block.
+            let direct_pre = matches!(self.blocks[pred].term, Some(Term::Br(t)) if t == header);
+            let can_split = matches!(self.blocks[pred].term, Some(Term::CondBr(_, t, f)) if t != f && (t == header || f == header));
+            if !direct_pre && !can_split {
+                continue;
+            }
+
+            let mut hoisted: Vec<u32> = Vec::new();
+            let mut hoisted_set: Vec<bool> = Vec::new();
+            loop {
+                let mut round_changed = false;
+                for &b in &body {
+                    let mut kept = Vec::with_capacity(self.blocks[b].body.len());
+                    let orig = std::mem::take(&mut self.blocks[b].body);
+                    for i in orig {
+                        let inst = &self.insts[i as usize];
+                        // Check safety to hoist.
+                        let safe = match self.class(&effects, i) {
+                            Effect::Pure => match &inst.op {
+                                Op::Load(_) => b == header,
+                                Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, ..)
+                                    if self.int_bits(inst.ty).is_some() =>
+                                {
+                                    b == header
+                                }
+                                Op::Call(f, args) => {
+                                    let fname = self.funcs[*f as usize].name.as_str();
+                                    let short = fname.strip_prefix("dx.op.").unwrap_or(fname);
+                                    let is_deriv = short.starts_with("unary.")
+                                        && args.first().and_then(|&a| self.int_k(a)).is_some_and(|(_, op)| (83..=86).contains(&op));
+                                    let is_dims = short.starts_with("getDimensions");
+                                    !is_deriv && (!is_dims || b == header)
+                                }
+                                _ => true,
+                            },
+                            Effect::Reads => {
+                                // Host tables (t252/t253/t255) are bounds-safe SRVs
+                                // anywhere in the loop; other read-only buffer loads
+                                // are only hoisted from the loop header itself.
+                                self.fixed_read(i, false, &ff)
+                                    || (every && b == header && self.fixed_read(i, true, &ff))
+                            }
+                            _ => false,
+                        };
+                        if !safe {
+                            kept.push(i);
+                            continue;
+                        }
+                        let mut invariant = true;
+                        for_each_operand(&inst.op, |v| {
+                            if let V::Inst(d) = v {
+                                let db = def_block[d as usize];
+                                if db == usize::MAX
+                                    || (db < in_loop.len() && in_loop[db])
+                                    || !dominates(&idom, db, pred)
+                                {
+                                    invariant = false;
+                                }
+                            }
+                        });
+                        if invariant {
+                            if hoisted_set.is_empty() {
+                                hoisted_set.resize(self.insts.len(), false);
+                            }
+                            hoisted.push(i);
+                            hoisted_set[i as usize] = true;
+                            // Tentatively place at `pred` (dominates `header`
+                            // and any split preheader) so dependent ops cascade.
+                            def_block[i as usize] = pred;
+                            round_changed = true;
+                        } else {
+                            kept.push(i);
+                        }
+                    }
+                    self.blocks[b].body = kept;
+                }
+                if !round_changed {
+                    break;
+                }
+            }
+            if hoisted.is_empty() {
+                continue;
+            }
+            let target = if direct_pre {
+                pred
+            } else {
+                let pre = self.blocks.len();
+                self.blocks.push(super::Block {
+                    phis: Vec::new(),
+                    body: Vec::new(),
+                    term: Some(Term::Br(header)),
+                });
+                if let Some(Term::CondBr(c, t, f)) = self.blocks[pred].term {
+                    self.blocks[pred].term = Some(Term::CondBr(
+                        c,
+                        if t == header { pre } else { t },
+                        if f == header { pre } else { f },
+                    ));
+                }
+                for &p in &self.blocks[header].phis {
+                    if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                        for (_, from) in incoming.iter_mut() {
+                            if *from == pred {
+                                *from = pre;
+                            }
+                        }
+                    }
+                }
+                idom.push(pred);
+                idom[header] = pre;
+                for &i in &hoisted {
+                    def_block[i as usize] = pre;
+                }
+                pre
+            };
+            self.blocks[target].body.extend(hoisted);
+            any_changed = true;
+        }
+        any_changed
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -2130,6 +2334,7 @@ impl Module {
             };
             call_kind.push(kind);
         }
+        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -2158,9 +2363,13 @@ impl Module {
         for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
-                u.native_half |= self.types[inst.ty.0 as usize] == TypeDef::Half;
+                u.native_half |= narrow(inst.ty);
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                for_each_operand(&inst.op, |v| {
+                    let ty = self.type_of(v);
+                    u.native_half |= narrow(ty);
+                    u.int64 |= wide(ty);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -2336,24 +2545,24 @@ mod tests {
                 for &b in &vals {
                     // Commutative int Add (reversed on round 1 -> must collide!)
                     let (x, y) = if round == 1 { (b, a) } else { (a, b) };
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst { ty: i32t, flags: 0, op: Op::Bin(Bin::Add, x, y) });
                     // Non-commutative float Add (reversed -> must NOT collide when a != b!)
-                    insts.push(Inst { ty: f32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst { ty: f32t, flags: 0, op: Op::Bin(Bin::Add, x, y) });
                     // Non-commutative int Sub
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Sub, x, y) });
+                    insts.push(Inst { ty: i32t, flags: 0, op: Op::Bin(Bin::Sub, x, y) });
                 }
             }
             for k in 0..16u32 {
-                insts.push(Inst { ty: f32t, op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]) });
-                insts.push(Inst { ty: i1t, op: Op::Cmp(pred::EQ, vals[(k % 6) as usize], vals[((k + 1) % 6) as usize]) });
-                insts.push(Inst { ty: i32t, op: Op::Select(vals[0], vals[(k % 6) as usize], vals[((k + 2) % 6) as usize]) });
-                insts.push(Inst { ty: i32t, op: Op::Extract(vals[(k % 6) as usize], k % 4) });
-                insts.push(Inst { ty: i32t, op: Op::Call(k % 3, vec![vals[0], vals[(k % 6) as usize], vals[((k + 3) % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Load(vals[(k % 6) as usize]) });
+                insts.push(Inst { ty: f32t, flags: 0, op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]) });
+                insts.push(Inst { ty: i1t, flags: 0, op: Op::Cmp(pred::EQ, vals[(k % 6) as usize], vals[((k + 1) % 6) as usize]) });
+                insts.push(Inst { ty: i32t, flags: 0, op: Op::Select(vals[0], vals[(k % 6) as usize], vals[((k + 2) % 6) as usize]) });
+                insts.push(Inst { ty: i32t, flags: 0, op: Op::Extract(vals[(k % 6) as usize], k % 4) });
+                insts.push(Inst { ty: i32t, flags: 0, op: Op::Call(k % 3, vec![vals[0], vals[(k % 6) as usize], vals[((k + 3) % 6) as usize]]) });
+                insts.push(Inst { ty: i32t, flags: 0, op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]) });
+                insts.push(Inst { ty: i32t, flags: 0, op: Op::Load(vals[(k % 6) as usize]) });
             }
-            insts.push(Inst { ty: i32t, op: Op::Phi(vec![(vals[0], 0)]) });
-            insts.push(Inst { ty: i32t, op: Op::Store(vals[0], vals[1]) });
+            insts.push(Inst { ty: i32t, flags: 0, op: Op::Phi(vec![(vals[0], 0)]) });
+            insts.push(Inst { ty: i32t, flags: 0, op: Op::Store(vals[0], vals[1]) });
         }
 
         let mut set = InstSet::default();
