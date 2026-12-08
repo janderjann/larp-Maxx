@@ -1741,12 +1741,18 @@ impl Store {
     }
 }
 
+/// Budget threshold below which [`kept_limit`] enforces the tight 128–512 MiB
+/// kept-mip ceiling: keeps memory savings on 8–12 GB cards without causing
+/// 300–600 ms streaming thrash hitches on 16–24 GB cards.
+const KEPT_CEILING_BELOW: u64 = 14 << 30;
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
+        (None, Some(target)) if target >= KEPT_CEILING_BELOW => u64::MAX,
         (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
         (None, None) => 0,
     }
@@ -1777,9 +1783,12 @@ mod kept_cap_tests {
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(Some(0), None), 128 << 20);
         assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+        assert_eq!(kept_limit(Some(12 << 30), None), 512 << 20);
+        assert_eq!(kept_limit(Some(14 << 30), None), u64::MAX);
+        assert_eq!(kept_limit(Some(u64::MAX), None), u64::MAX);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+        assert_eq!(kept_limit(Some(20 << 30), Some(512 << 20)), 512 << 20);
     }
 
     #[test]
