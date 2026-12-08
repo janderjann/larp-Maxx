@@ -1674,7 +1674,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        reap_now(bytes, object);
         return;
     }
     let started = {
@@ -2248,19 +2248,35 @@ fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
-    tracing::debug!(
-        "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
-         average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
-         to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
-        p.presents,
-        p.air.0 as f64 / n,
-        p.air.1,
-        p.call.0 as f64 / n / 1000.0,
-        p.call.1 as f64 / 1000.0,
-        if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
-        p.land.2 as f64 / 1000.0,
-        p.land.0,
-    );
+    if crate::cardzones::times() {
+        tracing::info!(
+            "presents sent ahead (LARP_CARD_TIMES): {} since the last line; earlier presents the card had not finished at each: {:.2} on \
+             average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
+             to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
+            p.presents,
+            p.air.0 as f64 / n,
+            p.air.1,
+            p.call.0 as f64 / n / 1000.0,
+            p.call.1 as f64 / 1000.0,
+            if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
+            p.land.2 as f64 / 1000.0,
+            p.land.0,
+        );
+    } else {
+        tracing::debug!(
+            "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
+             average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
+             to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
+            p.presents,
+            p.air.0 as f64 / n,
+            p.air.1,
+            p.call.0 as f64 / n / 1000.0,
+            p.call.1 as f64 / 1000.0,
+            if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
+            p.land.2 as f64 / 1000.0,
+            p.land.0,
+        );
+    }
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
@@ -3284,10 +3300,28 @@ fn create() -> windows::core::Result<Host> {
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
         let native_half = is_amd && crate::half_probe::matches(&device, &queue).unwrap_or(false);
+        let native16_ops = {
+            let mut opts4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4,
+                    (&raw mut opts4).cast(),
+                    size_of_val(&opts4) as u32,
+                )
+                .is_ok()
+                && opts4.Native16BitShaderOpsSupported.as_bool()
+        };
+        let native_half_ops = is_amd && native16_ops;
         larp_shader::emit::half_convert::set_native(native_half);
+        larp_shader::emit::half_convert::set_native_ops(native_half_ops);
         let native_min_max = is_amd && crate::half_probe::min_max_matches(&device, &queue).unwrap_or(false);
         larp_shader::emit::half_convert::set_native_min_max(native_min_max);
-        tracing::info!(native_half, native_min_max, "host shader probes");
+        tracing::info!(
+            native_half,
+            native_half_ops,
+            native_min_max,
+            "host shader probes"
+        );
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
@@ -5244,7 +5278,7 @@ impl Drop for Deferred {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 5. the title blocks on a fence without an event;
-/// 6. the flights hold [`LATE_MOST`] host lists: it waits until there are
+/// 6. the flights hold [`late_most`] host lists: it waits until there are
 ///    fewer, not until there are none.
 ///
 /// What the title is told (bottom-of-pipe writes, fence values) is told
@@ -5456,7 +5490,21 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+///
+/// 512, not the 256 it was: the profile's gameplay frames hold 219 to 264
+/// lists in the air — median 231 — so 256 was being reached every frame and
+/// the submitting thread stopped for it (`LATE_MOST` settles: 0.11 a frame on
+/// average, up to 0.8, and "submissions sent ahead" waited 2.2 ms in one
+/// second). At 512 the ceiling is above what a frame holds and the stop only
+/// happens when the CPU runs a whole frame ahead of the card. The slots it can
+/// hold: [`crate::descriptor::host`]'s `SINGLES` is 131,072 and a list takes
+/// 29, so 512 lists hold 14,848 of them; `STAGED` is 262,144.
+fn late_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("LARP_LATE_MOST").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n >= 64).unwrap_or(512)
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -7292,7 +7340,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// on the line's lock and [`LINE_LANDED`], and takes the whole list at
 /// once; it is the only thread that takes from it, so nothing is given
 /// back twice. No one waits for the list to drain: the count of lists in
-/// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
+/// the air ([`late_most`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
     frame_thread();
@@ -7524,29 +7572,55 @@ fn late_line(frames: f64) {
         return;
     }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::debug!(
-        "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
-         settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
-         title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}; \
-         {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
-        s[0],
-        s[1],
-        s[12] / 1000.0,
-        s[WHY_SYNC],
-        s[WHY_VALUE],
-        s[WHY_STALE],
-        s[WHY_READ],
-        s[15],
-        s[16],
-        s[17],
-        s[WHY_RUN],
-        s[WHY_MOST],
-        s[WHY_FENCE],
-        s[13],
-        s[14],
-    );
+    if crate::cardzones::times() {
+        tracing::info!(
+            "submissions sent ahead per frame (LARP_CARD_TIMES): {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
+             settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
+             title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
+             another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
+             a blocking fence wait {:.1}; \
+             {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
+            s[0],
+            s[1],
+            s[12] / 1000.0,
+            s[WHY_SYNC],
+            s[WHY_VALUE],
+            s[WHY_STALE],
+            s[WHY_READ],
+            s[15],
+            s[16],
+            s[17],
+            s[WHY_RUN],
+            s[WHY_MOST],
+            s[WHY_FENCE],
+            s[13],
+            s[14],
+        );
+    } else {
+        tracing::debug!(
+            "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
+             settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
+             title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
+             another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
+             a blocking fence wait {:.1}; \
+             {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
+            s[0],
+            s[1],
+            s[12] / 1000.0,
+            s[WHY_SYNC],
+            s[WHY_VALUE],
+            s[WHY_STALE],
+            s[WHY_READ],
+            s[15],
+            s[16],
+            s[17],
+            s[WHY_RUN],
+            s[WHY_MOST],
+            s[WHY_FENCE],
+            s[13],
+            s[14],
+        );
+    }
     {
         let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
         let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
@@ -10909,14 +10983,15 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            let most = late_most();
+            relay_wait(WHY_MOST, |line| line.lists < most);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -18321,6 +18396,25 @@ impl Host {
         self.card_mapped_buffer_as(pool, size, false)
     }
 
+    /// Whether the device has GPU upload heaps (`GPUUploadHeapSupported`): a
+    /// buffer the CPU maps lives in the card's memory, reached over a
+    /// resizable BAR.
+    pub(crate) fn gpu_upload_heaps(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
@@ -18339,16 +18433,7 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
+            if self.gpu_upload_heaps() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
@@ -18639,6 +18724,75 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A buffer as [`Host::uav_buffer_in_heap`]'s of `size` bytes placed at
+    /// byte `lead` of a `D3D12_HEAP_TYPE_GPU_UPLOAD` heap of its own, the CPU
+    /// mapping the whole buffer: the fed graphics heap
+    /// (`crate::heapfeed`), whose bytes the CPU then writes where the shaders
+    /// read them rather than staging them and copying them up the copy queue.
+    ///
+    /// `None` where the device has no GPU upload heaps
+    /// ([`Host::gpu_upload_heaps`]) or the heap cannot be made: the caller
+    /// makes the one in the card's memory that nothing maps.
+    #[track_caller]
+    pub(crate) fn fed_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !self.gpu_upload_heaps() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        size,
+                        "the fed graphics heap: no GPU upload heap for it; its bytes are staged and copied up (said once)"
+                    );
+                });
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live buffer of a heap the CPU may map; an empty read range
+        // (the CPU only writes through it, and reading write-combined memory
+        // over the bus is what must not happen).
+        let mapped = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)) };
+        if let Err(e) = mapped {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    size,
+                    "the fed graphics heap: its buffer could not be mapped; its bytes are staged and copied up (said once)"
+                );
+            });
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        note_buffer("the fed graphics heap, mapped in the card's memory", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte

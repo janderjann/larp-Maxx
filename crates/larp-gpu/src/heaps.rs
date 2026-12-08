@@ -164,6 +164,11 @@ impl Free {
     }
 }
 
+// SAFETY: D3D12 heaps are free-threaded. A released heap has every piece free,
+// so nothing writes through `span`'s mapping any more, and dropping it on
+// another thread only releases the driver objects.
+unsafe impl Send for Heap {}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
@@ -304,12 +309,12 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
+    // Handed to `larp-reaper` rather than dropped on the caller's thread.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        crate::host::reap_now(0, h);
     }
 }
 
