@@ -1674,7 +1674,7 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        reap_now(bytes, object);
+        drop(object);
         return;
     }
     let started = {
