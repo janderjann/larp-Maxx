@@ -502,7 +502,10 @@ impl Shader {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                if args.len() > at
+                    && self.m.type_of(args[at]) == i32t
+                    && self.m.u32_upper_bound(args[at], 5) > most
+                {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -1442,7 +1445,7 @@ mod tests {
         let voidt = s.t.void;
         let mut acc = zero;
         for step in 0..16u32 {
-            let off = s.m.i32(step * 4);
+            let off = s.m.i32(0x8000_0000 + step * 4);
             let loaded = if use_fast {
                 s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             } else {
@@ -1458,7 +1461,7 @@ mod tests {
             };
             acc = s.m.bin(b, Bin::Add, sum, one);
         }
-        let store_off = s.m.i32(64);
+        let store_off = s.m.i32(0x8000_0040);
         if use_fast {
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         } else {
