@@ -3285,7 +3285,9 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_amd(is_amd);
         let native_half = is_amd && crate::half_probe::matches(&device, &queue).unwrap_or(false);
         larp_shader::emit::half_convert::set_native(native_half);
-        tracing::info!(native_half, "host shader half-float conversion");
+        let native_min_max = is_amd && crate::half_probe::min_max_matches(&device, &queue).unwrap_or(false);
+        larp_shader::emit::half_convert::set_native_min_max(native_min_max);
+        tracing::info!(native_half, native_min_max, "host shader probes");
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),

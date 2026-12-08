@@ -979,8 +979,8 @@ mod gpu {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
                         if f32::from_bits(a).is_nan() {
                             if (lo_bits & 0x7FFF_FFFF) == 0
+                                && (c1 & 0x7FFF_FFFF) == 0
                                 && (c2 & 0x7FFF_FFFF) == 0
-                                && (*backend == "warp" || super::lower::host_is_amd())
                             {
                                 assert_eq!(g1 & 0x7FFF_FFFF, 0, "{backend} med3 {label} NaN input {a:#010x}: got {g1:#010x}");
                             } else {

@@ -85,6 +85,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::join_edges()),
             u8::from(larp_shader::emit::half_convert::native()),
             u8::from(larp_shader::emit::half_convert::native_ops()),
+            u8::from(larp_shader::emit::half_convert::native_min_max()),
         ]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user

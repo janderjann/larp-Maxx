@@ -5353,9 +5353,9 @@ impl<'a> Lower<'a> {
         if host_float_bits() & 1 != 0 {
             return r;
         }
-        if host_is_amd() {
-            // On AMD RDNA hardware, DXIL FMax/FMin compiles directly to
-            // v_max_f32/v_min_f32 with the exact same hardware semantics.
+        if super::half_convert::native_min_max() {
+            // Verified by the startup GPU probe: DXIL FMax/FMin preserves
+            // -0 < +0 on this device and driver.
             return r;
         }
         let c = self.cur;
@@ -5738,16 +5738,21 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        if fast_legacy_mul() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let finite_nonzero = |v: V| {
             self.s
                 .m
                 .float_value(v)
                 .is_some_and(|x| x.is_finite() && x != 0.0)
         };
-        if fast_legacy_mul() || finite_nonzero(a) || finite_nonzero(b) {
-            return self.s.m.bin(c, Bin::Mul, a, b);
+        let a_const = finite_nonzero(a);
+        let b_const = finite_nonzero(b);
+        if a_const && b_const {
+            return m;
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
         // check only the non-constant factor when one factor is a finite non-zero constant;
