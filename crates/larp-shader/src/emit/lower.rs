@@ -12437,7 +12437,7 @@ impl<'a> Lower<'a> {
             return float_result(self, f);
         }
         let native_f16 = (super::half_convert::native() || super::half_convert::native_ops())
-            && self.mode16 != Some(3)
+            && self.float_mode.round16 != Some(3)
             && v.omod == 0;
         if float2.contains(&name) {
             let use_native = native_f16
@@ -12799,7 +12799,7 @@ impl<'a> Lower<'a> {
         let f32t = self.s.t.f32;
         let native_f16 = float
             && (super::half_convert::native() || super::half_convert::native_ops())
-            && self.mode16 != Some(3)
+            && self.float_mode.round16 != Some(3)
             && (host_is_amd() || !matches!(op, "min_f16" | "max_f16"));
         let mut halves = Vec::new();
         for high in [false, true] {
