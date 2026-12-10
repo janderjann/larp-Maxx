@@ -2462,6 +2462,13 @@ fn lane_constant_masks(st: &Structured) -> bool {
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether the host GPU is AMD's ([`host_is_amd`]),
+    /// whatever [`set_host_amd`] said.
+    pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
 /// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
 /// without affecting NVIDIA GPUs.
@@ -2470,7 +2477,11 @@ pub fn set_host_amd(on: bool) {
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
-pub(super) fn host_is_amd() -> bool {
+pub fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
