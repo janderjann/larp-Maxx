@@ -299,7 +299,7 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let fits = |count: u32| {
+        let fits = |count: u32| -> windows::core::Result<()> {
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
@@ -310,22 +310,21 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
-            made.is_ok()
+            made.map(drop)
         };
-        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
-        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
-        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
-        // those slots so lighting & RT shadows read garbage and rendered pitch black!
-        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
         let uncapped = std::env::var("LARP_VIEW_HEAP")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        let views = if uncapped && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
+        let (views, uncapped_probe_hresult) = if uncapped {
+            match fits(UNCAPPED_VIEWS) {
+                Ok(()) => (UNCAPPED_VIEWS, None),
+                Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+            }
         } else {
-            PORTABLE_VIEWS
+            (PORTABLE_VIEWS, None)
         };
         tracing::info!(
             views,
+            uncapped_probe_hresult = ?uncapped_probe_hresult,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
