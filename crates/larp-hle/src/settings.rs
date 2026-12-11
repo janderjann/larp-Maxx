@@ -22,6 +22,7 @@ mod extra;
 mod file;
 pub(crate) mod look;
 mod menu;
+pub mod pause;
 mod share;
 
 use std::path::{Path, PathBuf};
