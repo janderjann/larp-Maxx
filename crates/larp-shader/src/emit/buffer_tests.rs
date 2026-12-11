@@ -1245,11 +1245,22 @@ mod gpu {
                 let med_body = vop3_med3(0, vgpr(1), 128, 242);
                 let mul_const_body = [vop2(0x07, 0, 1, 244)]; // v_mul_legacy_f32 with inline 2.0
 
-                let base_max = with_float_bits(0, || build_valu_cs(&max_body).dxil);
-                let base_med = with_float_bits(0, || build_valu_cs(&med_body).dxil);
-                let base_mul = with_float_bits(0, || build_valu_cs(&mul_const_body).dxil);
-                let expected_amd_max = with_float_bits(0b101, || build_valu_cs(&max_body).dxil);
-                let expected_amd_med = with_float_bits(0b101, || build_valu_cs(&med_body).dxil);
+                let (base_max, base_med, base_mul) = {
+                    let _g = ResetAmd(TEST_HOST_AMD.replace(Some(false)));
+                    (
+                        with_float_bits(0, || build_valu_cs(&max_body).dxil),
+                        with_float_bits(0, || build_valu_cs(&med_body).dxil),
+                        with_float_bits(0, || build_valu_cs(&mul_const_body).dxil),
+                    )
+                };
+                let (expected_amd_max, expected_amd_med, expected_amd_mul_off) = {
+                    let _g = ResetAmd(TEST_HOST_AMD.replace(Some(true)));
+                    (
+                        with_float_bits(0b101, || build_valu_cs(&max_body).dxil),
+                        with_float_bits(0b101, || build_valu_cs(&med_body).dxil),
+                        with_float_bits(0b000, || build_valu_cs(&mul_const_body).dxil),
+                    )
+                };
 
                 {
                     let _g = ResetAmd(TEST_HOST_AMD.replace(Some(false)));
@@ -1265,7 +1276,7 @@ mod gpu {
                     assert_eq!(build_valu_cs(&med_body).dxil, expected_amd_med, "AMD med3 must emit bit-2 fast-path");
                     assert_eq!(
                         build_valu_cs(&mul_const_body).dxil,
-                        base_mul,
+                        expected_amd_mul_off,
                         "AMD default (0b101) must keep bit-1 legacy_mul off"
                     );
                 }
