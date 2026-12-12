@@ -23,6 +23,7 @@
 
 mod console_insn;
 mod crash;
+mod crash_dump;
 mod detour;
 pub mod frame_batch_take;
 mod hooks;
