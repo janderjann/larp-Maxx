@@ -109,6 +109,27 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    // The title immediately calls the 64 KiB tiling slot for this 1D probe
+    // without checking the HRESULT (#6242). Give just this probe a one-byte
+    // element and one mip, keeping the requested display swizzle.
+    let desc = match desc {
+        ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout,
+            flags: 0x300000,
+        } if layout == SWIZZLED | Swizzle::SW_64KB_D.0 => {
+            ResourceDesc { format: 61, mips: 1, ..desc } // DXGI_FORMAT_R8_UNORM
+        }
+        _ => desc,
+    };
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "texture computer: no layout for the description");
         return E_INVALIDARG;
