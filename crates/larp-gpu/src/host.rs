@@ -280,6 +280,16 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// The queue the swap chain presents on ([`Host::present_queue`]): a
+    /// direct queue of its own at high priority, so that a picture frame
+    /// generation shows between two of the title's frames is not held behind
+    /// the next frame's work on the graphics queue (`LARP_PRESENT_QUEUE=0`:
+    /// the graphics queue itself). Its fence and the last value signalled on
+    /// it ([`Host::present_idle`]).
+    present_queue: ID3D12CommandQueue,
+    present_own: bool,
+    present_fence: ID3D12Fence,
+    present_sent: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -4927,6 +4937,37 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(ok = set.is_ok(), "host device: the runtime's background shader work is off (LARP_D3D12_BACKGROUND)");
         }
         larp_shader::emit::set_host_amd(is_amd);
+        let wine = on_wine();
+        let fsr_proxy_active = crate::fsrfg::proxy_enabled(is_amd, wine);
+        let present_own = !crate::slfg::ready()
+            && !fsr_proxy_active
+            && std::env::var("LARP_PRESENT_QUEUE").map_or(true, |v| v.trim() != "0");
+        let present_queue: ID3D12CommandQueue = if present_own {
+            step(
+                "creating the present queue",
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    ..Default::default()
+                }),
+            )?
+        } else {
+            queue.clone()
+        };
+        let present_fence: ID3D12Fence =
+            step("creating the present fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        tracing::info!(
+            own = present_own,
+            fsr_proxy = fsr_proxy_active,
+            "host device: presents on {} (LARP_PRESENT_QUEUE)",
+            if present_own {
+                "a queue of their own at high priority"
+            } else if fsr_proxy_active {
+                "the graphics queue (FSR proxy swap chain)"
+            } else {
+                "the graphics queue"
+            }
+        );
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
@@ -4959,7 +5000,6 @@ fn create() -> windows::core::Result<Host> {
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .map(|d| d.VendorId);
-        let wine = on_wine();
         let driver_id = if wine && vendor == Some(0x10de) {
             match crate::vkqueue::driver_id(&device) {
                 Ok(id) => Some(id),
@@ -5090,6 +5130,10 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            present_queue,
+            present_own,
+            present_fence,
+            present_sent: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             messages,
@@ -13403,14 +13447,110 @@ impl Host {
         with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
     }
 
-    /// Presents `swap_chain` during a graphics turn so the
-    /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
-    /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
+    /// Whether presentations run on a dedicated high-priority `present_queue`.
+    #[allow(dead_code)]
+    pub(crate) fn present_own(&self) -> bool {
+        self.present_own
+    }
+
+    /// Graphics queue `GRAPHICS` runs nothing sent to it from here on before
+    /// `fence` reaches `value` (frame generation: before its next generation
+    /// writes pictures the present queue may still read).
+    pub(crate) fn graphics_wait(&self, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: plain queries and a wait on our queue for a fence whose
+        // signal is on another queue already.
+        unsafe {
+            if value == 0 || fence.GetCompletedValue() >= value {
+                return;
+            }
+            if let Err(e) = self.with_queue(crate::queues::GRAPHICS, |q| q.Wait(fence, value)) {
+                tracing::warn!(error = %e, "frame generation: the graphics queue could not be told to wait");
+            }
+        }
+    }
+
+    /// Runs `list`, a closed list of ours that writes the swap chain's
+    /// buffer, on the present queue once `after` reaches `after_value` (0:
+    /// at once), and signals `fence` with `value` behind it.
+    pub(crate) fn run_on_present(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        after: &ID3D12Fence,
+        after_value: u64,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let cmd: ID3D12CommandList = list.cast()?;
+        if !self.present_own {
+            return self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
+                if after_value != 0 && after.GetCompletedValue() < after_value {
+                    q.Wait(after, after_value)?;
+                }
+                q.ExecuteCommandLists(&[Some(cmd)]);
+                q.Signal(fence, value)
+            });
+        }
+        // SAFETY: a closed list, our own dedicated present queue and the caller's fences.
+        unsafe {
+            if after_value != 0 && after.GetCompletedValue() < after_value {
+                self.present_queue.Wait(after, after_value)?;
+            }
+            self.present_queue.ExecuteCommandLists(&[Some(cmd)]);
+            self.present_queue.Signal(fence, value)?;
+        }
+        Ok(())
+    }
+
+    /// The present queue runs nothing sent to it from here on before the
+    /// graphics queue has run everything sent to it so far (the plain
+    /// present, whose copy runs on the graphics queue).
+    fn present_behind_graphics(&self) {
+        if !self.present_own {
+            return;
+        }
+        let value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+        // SAFETY: a plain query and a wait on our queue for a value whose
+        // signal is on the graphics queue.
+        unsafe {
+            if value == 0 || self.fences[crate::queues::GRAPHICS].GetCompletedValue() >= value {
+                return;
+            }
+            if let Err(e) = self.present_queue.Wait(&self.fences[crate::queues::GRAPHICS], value) {
+                tracing::warn!(error = %e, "swap chain: the present queue could not be told to wait");
+            }
+        }
+    }
+
+    /// Waits until everything sent to the present queue has run (bounded: a
+    /// removed device never signals).
+    pub(crate) fn present_idle(&self) {
+        if !self.present_own {
+            return;
+        }
+        let value = self.present_sent.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: our queue and its fence.
+        if unsafe { self.present_queue.Signal(&self.present_fence, value) }.is_err() {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: a plain query.
+        while unsafe { self.present_fence.GetCompletedValue() } < value && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    /// Presents `swap_chain`: directly on the dedicated `present_queue` when
+    /// active, else serialized under `graphics_turn` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
-            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+        if self.present_own {
+            // SAFETY: valid swap chain created on `self.present_queue`.
             unsafe { swap_chain.Present(0, present_flags()) }
-        })
+        } else {
+            with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+                unsafe { swap_chain.Present(0, present_flags()) }
+            })
+        }
     }
 
     /// Executes a frame-generation list. Only a failure before execution can
@@ -17558,7 +17698,7 @@ const BUFFERS: u32 = 2;
 /// chain, else [`swap_buffers`] of `LARP_SWAP_BUFFERS` and of frame
 /// generation as the settings ask for it (`settings.ini`, the menu or
 /// `LARP_FRAME_GENERATION`) or run it.
-fn buffers() -> u32 {
+fn buffers_for(present_own: bool) -> u32 {
     if crate::slfg::ready() {
         return crate::slfg::buffers();
     }
@@ -17579,8 +17719,14 @@ fn buffers() -> u32 {
         }
         asked.count()
     });
+    if let Some(n) = asked {
+        return n;
+    }
+    if present_own {
+        return 3;
+    }
     swap_buffers(
-        asked,
+        None,
         on_wine() && is_uma_if_ready(),
         frame_generation_wanted(),
     )
@@ -17804,11 +17950,122 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// The plain present with a present queue of its own ([`Host::present_queue`]):
+/// only that queue may write the swap chain's buffers (it alone waits for a
+/// buffer to leave the screen), so the present's copy on the graphics queue
+/// draws into a picture of ours, and a list on the present queue copies it
+/// into the buffer. Two pictures in turn, each with the value of `fence`
+/// behind the last copy that read it.
+struct Relay {
+    pictures: [Option<ID3D12Resource>; 2],
+    made_for: (u32, u32, i32),
+    read_until: [u64; 2],
+    turn: usize,
+    fence: ID3D12Fence,
+    sent: u64,
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
+}
+
+impl Relay {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Relay> {
+        // SAFETY: plain object creation.
+        let fence = unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }?;
+        Ok(Relay {
+            pictures: [None, None],
+            made_for: (0, 0, 0),
+            read_until: [0; 2],
+            turn: 0,
+            fence,
+            sent: 0,
+            lists: Vec::new(),
+        })
+    }
+
+    /// The next picture to draw the present into, of the buffers' size and
+    /// format; the graphics queue is put behind the present queue's last
+    /// read of it.
+    fn picture(&mut self, host: &Host, width: u32, height: u32, format: DXGI_FORMAT) -> Option<(usize, ID3D12Resource)> {
+        if self.made_for != (width, height, format.0) {
+            host.present_idle();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let made = [
+                crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COMMON),
+                crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COMMON),
+            ];
+            if made.iter().any(Option::is_none) {
+                tracing::warn!(width, height, "swap chain: no pictures of ours for the present queue");
+                return None;
+            }
+            self.pictures = made;
+            self.made_for = (width, height, format.0);
+            self.read_until = [0; 2];
+        }
+        self.turn ^= 1;
+        host.graphics_wait(&self.fence, self.read_until[self.turn]);
+        Some((self.turn, self.pictures[self.turn].clone()?))
+    }
+
+    /// On the present queue, behind everything sent to the graphics queue:
+    /// picture `turn` into `back`, the swap chain's current buffer.
+    fn copy(&mut self, host: &Host, turn: usize, back: &ID3D12Resource) -> windows::core::Result<()> {
+        let Some(picture) = self.pictures[turn].clone() else { return Ok(()) };
+        // SAFETY: a plain query; our lists, run once their last run is behind
+        // our fence; our picture and the swap chain's buffer.
+        unsafe {
+            let finished = self.fence.GetCompletedValue();
+            let index = match self.lists.iter().position(|l| l.2 <= finished) {
+                Some(i) => i,
+                None => {
+                    let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList =
+                        host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    list.Close()?;
+                    self.lists.push((allocator, list, 0));
+                    self.lists.len() - 1
+                }
+            };
+            let (allocator, list, sent) = &mut self.lists[index];
+            allocator.Reset()?;
+            list.Reset(&*allocator, None)?;
+            list.ResourceBarrier(&[
+                transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.CopyResource(back, &picture);
+            list.ResourceBarrier(&[
+                transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                transition(&picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+            list.Close()?;
+            host.present_behind_graphics();
+            host.present_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.sent += 1;
+            host.present_queue.Signal(&self.fence, self.sent)?;
+            *sent = self.sent;
+            self.read_until[turn] = self.sent;
+        }
+        Ok(())
+    }
+}
+
 struct Presenter {
     /// Declared before `swap_chain` so AMD's proxy context disables and drains
     /// before the underlying swap-chain COM reference is released.
     fsr_proxy: Option<crate::fsrfg::Proxy>,
     swap_chain: IDXGISwapChain3,
+    /// With a present queue of its own: the plain present's way into the
+    /// swap chain's buffers.
+    relay: Option<Relay>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -21616,6 +21873,7 @@ impl Host {
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
             retire_presenter(&mut presenter);
+            self.present_idle();
         } else if let Some(p) = presenter.as_ref()
             && let Some(title_hwnd) = adoptable_title_window(p.fallback, p.hwnd)
         {
@@ -21627,6 +21885,7 @@ impl Host {
                 "swap chain: title window appeared; switching from fallback window"
             );
             retire_presenter(&mut presenter);
+            self.present_idle();
             reuse_fallback = Some(old_fallback);
         }
         if presenter.is_none() {
@@ -21660,10 +21919,11 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            self.present_idle();
             if let Some(proxy) = p.fsr_proxy.as_mut() {
                 proxy.disable(p.swap_chain.as_raw());
             }
-            let count = buffers();
+            let count = buffers_for(self.present_own);
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -21726,6 +21986,13 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // With a present queue of its own the copy draws into a picture of ours,
+            // which that queue copies into the buffer below ([`Relay`]).
+            let relayed = match p.relay.as_mut() {
+                Some(relay) => Some(relay.picture(self, width, height, format)?),
+                None => None,
+            };
+            let target = relayed.as_ref().map_or_else(|| back.clone(), |(_, picture)| picture.clone());
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -21764,27 +22031,27 @@ impl Host {
             let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
+                list.ResourceBarrier(&[transition(&target, *state, next)]);
                 *state = next;
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                list.CopyResource(&target, texture);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &target, [width, height], format, texture, format, false);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &target, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
+                        crate::capture::read_back(&self.device, list, &target)
                     } else {
                         crate::capture::read_back(&self.device, list, texture)
                     }
@@ -21794,11 +22061,11 @@ impl Host {
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);
-                list.ResourceBarrier(&[transition(&back, before, after)]);
+                list.ResourceBarrier(&[transition(&target, before, after)]);
             }
             // The layer's panel over the frame, if one shows.
             let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                if overlay_shown { crate::overlay::record(self, list, &target, format, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -21806,7 +22073,7 @@ impl Host {
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
             if let Some((before, after)) = to_present {
-                list.ResourceBarrier(&[transition(&back, before, after)]);
+                list.ResourceBarrier(&[transition(&target, before, after)]);
             }
             crate::cardzones::layer_close(list);
             copy.close();
@@ -21837,6 +22104,12 @@ impl Host {
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                } else if let (Some(relay), Some((turn, _))) = (p.relay.as_mut(), relayed.as_ref()) {
+                    if let Err(e) = relay.copy(self, *turn, &back) {
+                        tracing::warn!(error = %e, "swap chain: the present queue's copy did not run");
+                    }
+                } else {
+                    self.present_behind_graphics();
                 }
                 presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {
@@ -21987,7 +22260,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: buffers_for(self.present_own),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -21997,7 +22270,7 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let queue = &self.queues[crate::queues::GRAPHICS];
+            let queue = &self.present_queue;
             let (swap_chain, fsr_proxy) = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
@@ -22012,6 +22285,12 @@ impl Host {
                         None,
                     )
                 }
+                None if self.present_own => (
+                    factory
+                        .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                    None,
+                ),
                 None => match crate::fsrfg::Proxy::create(self.is_amd(), &factory, queue, hwnd, &desc) {
                     Some((chain, proxy)) => (chain, Some(proxy)),
                     None => (
@@ -22077,9 +22356,11 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            let relay = if self.present_own { Some(Relay::new(&self.device)?) } else { None };
             Ok(Presenter {
                 fsr_proxy,
                 swap_chain,
+                relay,
                 width,
                 height,
                 format,

@@ -625,7 +625,7 @@ fn parse_proxy_setting(setting: Option<&str>, is_amd: bool, on_wine: bool) -> bo
     )
 }
 
-fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
+pub(crate) fn proxy_enabled(is_amd: bool, on_wine: bool) -> bool {
     static SETTING: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let setting = SETTING.get_or_init(|| std::env::var("LARP_FSR_PROXY").ok());
     parse_proxy_setting(setting.as_deref(), is_amd, on_wine)
